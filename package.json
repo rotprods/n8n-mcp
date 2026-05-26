@@ -177,6 +177,7 @@
   "overrides": {
     "pyodide": "0.26.4",
     "isolated-vm": "npm:empty-npm-package@1.0.0",
-    "@getzep/zep-cloud": "^3.22.0"
+    "@getzep/zep-cloud": "^3.22.0",
+    "fast-xml-parser": "^5.8.0"
   }
 }
