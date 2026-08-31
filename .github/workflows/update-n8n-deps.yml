@@ -1,233 +1,143 @@
 name: Update n8n Dependencies
 
 on:
-  # Run every Monday at 9 AM UTC
   schedule:
     - cron: '0 9 * * 1'
-  
-  # Allow manual trigger
   workflow_dispatch:
-    inputs:
-      create_pr:
-        description: 'Create a PR for updates'
-        required: true
-        type: boolean
-        default: true
-      auto_merge:
-        description: 'Auto-merge PR if tests pass'
-        required: true
-        type: boolean
-        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-n8n-dependencies
+  cancel-in-progress: false
 
 jobs:
-  check-and-update:
+  check-update-validate-and-propose:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 30
     permissions:
       contents: write
       pull-requests: write
-    
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: true
+          fetch-depth: 0
           lfs: true
-      
+
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
-          cache: 'npm'
-      
-      - name: Check for updates (dry run)
+          cache: npm
+
+      - name: Check for updates
         id: check
+        shell: bash
         run: |
-          # Ensure we're in the right directory
-          cd ${{ github.workspace }}
-          
-          # First do a dry run to check if updates are needed
-          node scripts/update-n8n-deps.js --dry-run > update-check.log 2>&1 || {
-            echo "❌ Error running update check:"
-            cat update-check.log
-            exit 1
-          }
-          
-          # Check if updates are available
-          if grep -q "update available" update-check.log; then
-            echo "updates_available=true" >> $GITHUB_OUTPUT
-            echo "📦 Updates available!"
-          else
-            echo "updates_available=false" >> $GITHUB_OUTPUT
-            echo "✅ All dependencies are up to date"
-          fi
-          
-          # Show the check results
+          set -euo pipefail
+          node scripts/update-n8n-deps.js --dry-run > update-check.log 2>&1
           cat update-check.log
-      
+          if grep -q "update available" update-check.log; then
+            echo "updates_available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "updates_available=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Apply updates
         if: steps.check.outputs.updates_available == 'true'
         id: update
+        shell: bash
         run: |
-          # Ensure we're in the right directory
-          cd ${{ github.workspace }}
-          
-          # Run the actual update
-          node scripts/update-n8n-deps.js || {
-            echo "❌ Error running update:"
-            exit 1
-          }
-          
-          # Check if files changed
-          if git diff --quiet; then
-            echo "files_changed=false" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          node scripts/update-n8n-deps.js
+          if git diff --quiet -- package.json package-lock.json; then
+            echo "files_changed=false" >> "$GITHUB_OUTPUT"
           else
-            echo "files_changed=true" >> $GITHUB_OUTPUT
-          fi
-      
-      - name: Create update branch
-        if: steps.update.outputs.files_changed == 'true' && (github.event_name == 'schedule' || inputs.create_pr)
-        id: branch
-        run: |
-          BRANCH_NAME="update-n8n-deps-$(date +%Y%m%d)"
-          echo "branch_name=$BRANCH_NAME" >> $GITHUB_OUTPUT
-          
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          
-          git checkout -b $BRANCH_NAME
-          git add package.json package-lock.json
-          
-          # Get update summary (file is written by the update script)
-          UPDATE_SUMMARY=$(cat update-summary.txt 2>/dev/null || echo "Updated n8n dependencies")
-          
-          # Create commit message using heredoc
-          COMMIT_MSG=$(cat <<'COMMIT_EOF'
-          chore: update n8n dependencies
-          
-          ${UPDATE_SUMMARY}
-          
-          🤖 Automated dependency update
-          COMMIT_EOF
-          )
-          # Replace placeholder with actual summary
-          COMMIT_MSG="${COMMIT_MSG//\${UPDATE_SUMMARY}/$UPDATE_SUMMARY}"
-          
-          git commit -m "$COMMIT_MSG"
-          git push origin $BRANCH_NAME
-          
-          # Save update summary as output for PR
-          {
-            echo 'UPDATE_SUMMARY<<EOF'
-            if [ -f update-summary.txt ]; then
-              cat update-summary.txt
-            else
-              echo "See commit for details"
-            fi
-            echo 'EOF'
-          } >> $GITHUB_OUTPUT
-      
-      - name: Create Pull Request
-        if: steps.branch.outputs.branch_name != ''
-        uses: peter-evans/create-pull-request@v5
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          branch: ${{ steps.branch.outputs.branch_name }}
-          title: 'chore: Update n8n dependencies'
-          body: |
-            ## 🔄 Automated n8n Dependency Update
-            
-            This PR updates n8n dependencies to their latest versions.
-            
-            ### 📦 Updates
-            ```
-            ${{ steps.update.outputs.UPDATE_SUMMARY }}
-            ```
-            
-            ### ✅ Validation
-            - [x] Dependencies updated
-            - [x] Lock file updated
-            - [x] Database rebuilt successfully
-            - [x] All tests passed
-            
-            ### 🔍 Review Checklist
-            - [ ] Review the [n8n release notes](https://docs.n8n.io/release-notes/)
-            - [ ] Check for breaking changes
-            - [ ] Test core functionality
-            
-            ---
-            *This PR was automatically created by the n8n dependency update workflow.*
-          labels: |
-            dependencies
-            automated
-          assignees: ${{ github.repository_owner }}
-          
-      - name: Auto-merge PR (if enabled)
-        if: steps.branch.outputs.branch_name != '' && inputs.auto_merge
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # Wait for PR to be created
-          sleep 10
-          
-          # Find the PR
-          PR_NUMBER=$(gh pr list --head ${{ steps.branch.outputs.branch_name }} --json number -q '.[0].number')
-          
-          if [ -n "$PR_NUMBER" ]; then
-            echo "Auto-merging PR #$PR_NUMBER..."
-            gh pr merge $PR_NUMBER --merge --auto
+            echo "files_changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-  # Direct commit option (for manual trigger)
-  direct-update:
-    if: github.event_name == 'workflow_dispatch' && !inputs.create_pr
-    runs-on: ubuntu-latest
-    
-    permissions:
-      contents: write
-    
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          lfs: true
-      
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-      
-      - name: Update dependencies
+      - name: Install exact updated dependency graph
+        if: steps.update.outputs.files_changed == 'true'
+        run: npm ci
+
+      - name: Typecheck updated dependency graph
+        if: steps.update.outputs.files_changed == 'true'
+        run: npm run typecheck
+
+      - name: Build updated dependency graph
+        if: steps.update.outputs.files_changed == 'true'
+        run: npm run build
+
+      - name: Rebuild database
+        if: steps.update.outputs.files_changed == 'true'
+        run: npm run db:rebuild
+
+      - name: Run test suite
+        if: steps.update.outputs.files_changed == 'true'
+        run: npm run test:run
+
+      - name: Build validation receipt
+        if: steps.update.outputs.files_changed == 'true'
+        id: receipt
+        shell: bash
         run: |
-          node scripts/update-n8n-deps.js
-          
-          # Check if files changed
-          if ! git diff --quiet; then
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            
-            git add package.json package-lock.json
-            
-            # Get update summary
-            UPDATE_SUMMARY=$(cat update-summary.txt || echo "Updated n8n dependencies")
-            
-            # Create commit message using heredoc
-            COMMIT_MSG=$(cat <<'COMMIT_EOF'
-            chore: update n8n dependencies
-            
-            ${UPDATE_SUMMARY}
-            
-            🤖 Automated dependency update
-            COMMIT_EOF
-            )
-            # Replace placeholder with actual summary
-            COMMIT_MSG="${COMMIT_MSG//\${UPDATE_SUMMARY}/$UPDATE_SUMMARY}"
-            
-            git commit -m "$COMMIT_MSG"
-            
-            git push
-          else
-            echo "No updates needed"
-          fi
+          set -euo pipefail
+          echo "package_sha256=$(sha256sum package.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "lock_sha256=$(sha256sum package-lock.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Commit validated update to proposal branch
+        if: steps.update.outputs.files_changed == 'true'
+        id: branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="update-n8n-deps-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add package.json package-lock.json
+          git commit -m "chore: update n8n dependencies"
+          git push --set-upstream origin "$branch"
+          echo "name=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Create evidence-bound pull request
+        if: steps.branch.outputs.name != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+          SOURCE_SHA: ${{ steps.receipt.outputs.source_sha }}
+          PACKAGE_SHA: ${{ steps.receipt.outputs.package_sha256 }}
+          LOCK_SHA: ${{ steps.receipt.outputs.lock_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          body_file="$(mktemp)"
+          cat > "$body_file" <<EOF
+          ## Automated n8n dependency update
+
+          This PR was created only after the updater completed the following gates successfully in the same workflow run:
+
+          - npm ci
+          - npm run typecheck
+          - npm run build
+          - npm run db:rebuild
+          - npm run test:run
+
+          ### Evidence
+
+          - source SHA before proposal commit: \`${SOURCE_SHA}\`
+          - package.json SHA-256: \`${PACKAGE_SHA}\`
+          - package-lock.json SHA-256: \`${LOCK_SHA}\`
+          - workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          No auto-merge is requested by this workflow. Protected-branch policy and required checks remain authoritative.
+          EOF
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore: update n8n dependencies" \
+            --body-file "$body_file"
